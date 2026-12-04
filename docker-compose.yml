@@ -61,5 +61,10 @@ services:
       - orders
       - inventory
 
+  jaegar:
+    image: jaegartracing/jaegar
+    ports:
+      - "16686:16686"
+
 volumes:
   pgdata:
