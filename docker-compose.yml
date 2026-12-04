@@ -1,0 +1,65 @@
+name: observability-shop
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: shop
+      POSTGRES_PASSWORD: shop
+      POSTGRES_DB: shop
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shop -d shop"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  inventory:
+    build: ./services/inventory
+    environment:
+      DATABASE_URL: postgresql://shop:shop@postgres:5432/shop
+    ports:
+      - "8002:5000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  payments:
+    build: ./services/payments
+    environment:
+      PAYMENT_FAILURE_RATE: "0"
+      PAYMENT_LATENCY_MS: "50"
+    ports:
+      - "8003:5000"
+
+  orders:
+    build: ./services/orders
+    environment:
+      INVENTORY_URL: http://inventory:5000
+      PAYMENTS_URL: http://payments:5000
+      DATABASE_URL: postgresql://shop:shop@postgres:5432/shop
+    ports:
+      - "8001:5000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      inventory:
+        condition: service_started
+      payments:
+        condition: service_started
+
+  gateway:
+    build: ./services/gateway
+    environment:
+      ORDERS_URL: http://orders:5000
+      INVENTORY_URL: http://inventory:5000
+    ports:
+      - "8000:5000"
+    depends_on:
+      - orders
+      - inventory
+
+volumes:
+  pgdata:
