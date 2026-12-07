@@ -18,8 +18,11 @@ services:
 
   inventory:
     build: ./services/inventory
+    env_file:
+      - ./otel.env
     environment:
       DATABASE_URL: postgresql://shop:shop@postgres:5432/shop
+      OTEL_SERVICE_NAME: inventory
     ports:
       - "8002:5000"
     depends_on:
@@ -28,18 +31,24 @@ services:
 
   payments:
     build: ./services/payments
+    env_file:
+      - ./otel.env
     environment:
       PAYMENT_FAILURE_RATE: "0"
       PAYMENT_LATENCY_MS: "50"
+      OTEL_SERVICE_NAME: payments
     ports:
       - "8003:5000"
 
   orders:
     build: ./services/orders
+    env_file:
+      - ./otel.env
     environment:
       INVENTORY_URL: http://inventory:5000
       PAYMENTS_URL: http://payments:5000
       DATABASE_URL: postgresql://shop:shop@postgres:5432/shop
+      OTEL_SERVICE_NAME: orders
     ports:
       - "8001:5000"
     depends_on:
