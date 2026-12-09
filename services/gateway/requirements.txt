@@ -3,5 +3,6 @@ gunicorn==23.0.0
 requests==2.32.3
 opentelemetry-api==1.45.3
 opentelemetry-sdk==1.45.3
+opentelemetry-distro==0.66b3
 opentelemetry-instrumentation-flask==0.66b3
 opentelemetry-exporter-otlp==1.45.3

@@ -13,8 +13,13 @@ import os
 
 import requests
 from flask import Flask, jsonify, request
+from opentelemetry import trace
+from opentelemetry.propagate import extract, inject
 
 app = Flask(__name__)
+tracer = trace.get_tracer(__name__)
+
+headers = {}
 
 ORDERS_URL = os.getenv("ORDERS_URL", "http://orders:5000")
 INVENTORY_URL = os.getenv("INVENTORY_URL", "http://inventory:5000")
@@ -36,18 +41,28 @@ def health():
 
 @app.get("/products")
 def products():
-    try:
-        resp = requests.get(f"{INVENTORY_URL}/products", timeout=5)
-    except requests.RequestException as exc:
-        return jsonify({"error": "inventory unreachable", "detail": str(exc)}), 502
+    ctx = extract(request.headers)
+
+    with tracer.start_as_current_span("gateway-handle-products", context=ctx):
+        try:
+            with tracer.start_as_current_span("call-inventory"):
+                inject(headers)
+                resp = requests.get(f"{INVENTORY_URL}/products", headers=headers, timeout=5)
+        except requests.RequestException as exc:
+            return jsonify({"error": "inventory unreachable", "detail": str(exc)}), 502
     return forward(resp)
 
 
 @app.post("/checkout")
 def checkout():
+    ctx = extract(request.headers)
     payload = request.get_json(silent=True) or {}
-    try:
-        resp = requests.post(f"{ORDERS_URL}/orders", json=payload, timeout=10)
-    except requests.RequestException as exc:
-        return jsonify({"error": "orders unreachable", "detail": str(exc)}), 502
+
+    with tracer.start_as_current_span("gateway-handle-checkout", context=ctx):
+        try:
+            with tracer.start_as_current_span("call-orders"):
+                inject(headers)
+                resp = requests.post(f"{ORDERS_URL}/orders", headers=headers, json=payload, timeout=10)
+        except requests.RequestException as exc:
+            return jsonify({"error": "orders unreachable", "detail": str(exc)}), 502
     return forward(resp)

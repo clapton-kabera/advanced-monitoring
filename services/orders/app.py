@@ -19,8 +19,11 @@ import psycopg2
 import psycopg2.extras
 import requests
 from flask import Flask, jsonify, request
+from opentelemetry import trace
+from opentelemetry.propagate import extract, inject
 
 app = Flask(__name__)
+tracer = trace.get_tracer(__name__)
 
 INVENTORY_URL = os.getenv("INVENTORY_URL", "http://inventory:5000")
 PAYMENTS_URL = os.getenv("PAYMENTS_URL", "http://payments:5000")
@@ -58,11 +61,14 @@ def health():
 
 @app.get("/orders")
 def list_orders():
-    rows = db_execute(
-        "SELECT id, sku, quantity, amount_cents, status, created_at "
-        "FROM orders ORDER BY id DESC LIMIT 20",
-        fetch=True,
-    )
+    ctx = extract(request.headers)
+
+    with tracer.start_as_current_span("orders-get-orders", context=ctx):
+        rows = db_execute(
+            "SELECT id, sku, quantity, amount_cents, status, created_at "
+            "FROM orders ORDER BY id DESC LIMIT 20",
+            fetch=True,
+        )
     return jsonify(rows)
 
 
@@ -70,6 +76,8 @@ def list_orders():
 def create_order():
     data = request.get_json(silent=True) or {}
     sku = data.get("sku")
+    ctx = extract(request.headers)
+
     try:
         quantity = int(data.get("quantity", 1))
     except (TypeError, ValueError):
@@ -78,44 +86,56 @@ def create_order():
         return jsonify({"error": "body must be {\"sku\": str, \"quantity\": int >= 1}"}), 400
 
     # 1. Reserve stock
-    try:
-        reserve = requests.post(
-            f"{INVENTORY_URL}/reserve", json={"sku": sku, "quantity": quantity}, timeout=5
-        )
-    except requests.RequestException as exc:
-        return jsonify({"error": "inventory unreachable", "detail": str(exc)}), 502
-    if reserve.status_code != 200:
-        return jsonify({"error": "reservation failed", "detail": safe_json(reserve)}), reserve.status_code
-
-    amount_cents = reserve.json()["amount_cents"]
-
-    # 2. Charge payment
-    try:
-        charge = requests.post(
-            f"{PAYMENTS_URL}/charge", json={"amount_cents": amount_cents}, timeout=5
-        )
-        charge_ok = charge.status_code == 200
-        charge_detail = safe_json(charge)
-    except requests.RequestException as exc:
-        charge_ok, charge_detail = False, {"error": str(exc)}
-
-    if not charge_ok:
-        # 3b. Compensate: give the stock back
+    with tracer.start_as_current_span("handle-orders", context=ctx):
         try:
-            requests.post(
-                f"{INVENTORY_URL}/release", json={"sku": sku, "quantity": quantity}, timeout=5
-            )
-        except requests.RequestException:
-            pass  # in a real system this would go to a retry queue
-        save_order(sku, quantity, amount_cents, "PAYMENT_FAILED")
-        return jsonify({"error": "payment failed", "detail": charge_detail}), 502
+            with tracer.start_as_current_span("call-inventory"):
+                headers = {}
+                inject(headers)
+                reserve = requests.post(
+                    f"{INVENTORY_URL}/reserve", json={"sku": sku, "quantity": quantity}, headers=headers, timeout=5
+                )
+        except requests.RequestException as exc:
+            return jsonify({"error": "inventory unreachable", "detail": str(exc)}), 502
+        if reserve.status_code != 200:
+            return jsonify({"error": "reservation failed", "detail": safe_json(reserve)}), reserve.status_code
 
-    # 3a. Success
-    save_order(sku, quantity, amount_cents, "PAID")
-    return jsonify({
-        "status": "PAID",
-        "sku": sku,
-        "quantity": quantity,
-        "amount_cents": amount_cents,
-        "transaction_id": charge_detail.get("transaction_id"),
-    }), 201
+        amount_cents = reserve.json()["amount_cents"]
+
+        # 2. Charge payment
+        try:
+            with tracer.start_as_current_span("call-payment"):
+                headers = {}
+                inject(headers)
+                charge = requests.post(
+                    f"{PAYMENTS_URL}/charge", json={"amount_cents": amount_cents}, headers=headers, timeout=5
+                )
+            charge_ok = charge.status_code == 200
+            charge_detail = safe_json(charge)
+        except requests.RequestException as exc:
+            charge_ok, charge_detail = False, {"error": str(exc)}
+
+        if not charge_ok:
+            # 3b. Compensate: give the stock back
+            try:
+                with tracer.start_as_current_span("call-inventory"):
+                    headers = {}
+                    inject(headers)
+                    requests.post(
+                        f"{INVENTORY_URL}/release", json={"sku": sku, "quantity": quantity}, headers=headers, timeout=5
+                    )
+            except requests.RequestException:
+                pass  # in a real system this would go to a retry queue
+            
+            # Save the order with PAYMENT_FAILED status
+            save_order(sku, quantity, amount_cents, "PAYMENT_FAILED")
+            return jsonify({"error": "payment failed", "detail": charge_detail}), 502
+
+        # 3a. Success
+        save_order(sku, quantity, amount_cents, "PAID")
+        return jsonify({
+            "status": "PAID",
+            "sku": sku,
+            "quantity": quantity,
+            "amount_cents": amount_cents,
+            "transaction_id": charge_detail.get("transaction_id"),
+        }), 201
