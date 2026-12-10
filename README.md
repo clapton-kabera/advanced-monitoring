@@ -5,16 +5,7 @@ A small Flask microservice shop instrumented end to end: **traces** (OpenTelemet
 (RED + business metrics → Prometheus), **dashboards** and **alerts** (Grafana, Prometheus rules).
 Runs locally with Docker Compose and on **AWS ECS Fargate**.
 
-```
-client ─► gateway :8000 ─► orders :8001 ─┬─► inventory :8002 ─► postgres
-                                          ├─► payments  :8003  (fault injection: /admin/chaos)
-                                          └─► postgres
-
-traces   apps ──OTLP──► Jaeger ◄────────────┐
-metrics  Prometheus ──scrape /metrics──► apps │  Grafana: metrics ─exemplar─► trace ─► logs
-logs     apps ─stdout JSON─► Alloy ─► Loki ◄──┘           logs ─trace_id─► trace
-alerts   Prometheus rules: 5xx rate > 5% or p95 > 300 ms, for 10 minutes
-```
+![architecture diagram](docs/advanced_monitoring.png)
 
 ## Quick start (local)
 
