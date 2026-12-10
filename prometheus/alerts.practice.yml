@@ -1,0 +1,46 @@
+# Alert rules - PRACTICE version: same thresholds, 1-minute windows,
+# so a drill fires in ~2 minutes instead of 10+. NOT the submitted config.
+
+groups:
+  - name: shop-red
+    rules:
+      # ---------------------------------------------------------------- errors
+      # Share of requests answered with 5xx, per service, over the last 5 min.
+      # Only 5xx count: a 4xx (bad input, unknown SKU) is the CLIENT's mistake,
+      # not a sign that our system is broken.
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum by (service) (rate(http_requests_total{status=~"5.."}[1m]))
+            /
+            sum by (service) (rate(http_requests_total[1m]))
+          ) > 0.05
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }}: {{ $value | humanizePercentage }} of requests failing"
+          description: >-
+            More than 5% of {{ $labels.service }} requests returned 5xx for 1 minute (practice).
+            Open the "Shop - Service Overview" dashboard, click an exemplar on the
+            latency graph or search Jaeger for error=true to find the failing span.
+
+      # --------------------------------------------------------------- latency
+      # "Latency above 300 ms" is measured as the 95th percentile: 95% of
+      # requests are faster than this. An average would hide a slow tail;
+      # the maximum would page on one unlucky request.
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (service, le) (rate(http_request_duration_seconds_bucket[1m]))
+          ) > 0.3
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }}: p95 latency {{ $value | humanizeDuration }}"
+          description: >-
+            95th percentile latency of {{ $labels.service }} has been above 300 ms
+            for 1 minute (practice). Click a slow exemplar on the dashboard to open its trace
+            and see which span is taking the time.

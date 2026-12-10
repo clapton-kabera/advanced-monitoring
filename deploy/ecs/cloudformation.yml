@@ -1,0 +1,377 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  observability-shop on ECS Fargate - two services in one cluster:
+  "shop" (4 Flask apps + Postgres) and "obs" (Jaeger, Prometheus, Grafana).
+  App logs go to CloudWatch Logs via the awslogs driver.
+
+# ---------------------------------------------------------------------------
+# Layout
+#
+#   VPC (default) ── public subnets ── security group (your IP only, from outside)
+#     │
+#     ├── ECS service "shop"  (1 Fargate task, awsvpc = its own IP)
+#     │     postgres :5432  gateway :8000  orders :8001  inventory :8002  payments :8003
+#     │     containers in a task share localhost  ->  http://localhost:8001 etc.
+#     │     DNS name: shop.shop.local  (Cloud Map)
+#     │
+#     └── ECS service "obs"   (1 Fargate task)
+#           jaeger :16686/:4317   prometheus :9090   grafana :3000
+#           DNS name: obs.shop.local
+#
+#   shop ──OTLP gRPC──► obs.shop.local:4317            (traces)
+#   obs  ──scrape────►  shop.shop.local:8000-8003      (metrics)
+#   shop ──awslogs───►  CloudWatch /ecs/observability-shop   (logs)
+#   Grafana ──task role──► CloudWatch Logs Insights
+# ---------------------------------------------------------------------------
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC to run in (deploy.sh passes the default VPC).
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: PUBLIC subnets (tasks get public IPs so they can pull images without a NAT gateway).
+  AllowedCidr:
+    Type: String
+    Description: Your IP as x.x.x.x/32 - the only address allowed to reach the UIs and the gateway.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$'
+  ImageTag:
+    Type: String
+    Description: Tag of the images pushed to ECR by deploy.sh.
+  GrafanaAdminPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Description: Grafana admin password.
+
+Resources:
+  # ============================================================ cluster & logs
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref AWS::StackName
+      ClusterSettings:
+        - Name: containerInsights
+          Value: disabled   # CPU/memory come from our own /metrics; Insights would cost extra
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/observability-shop   # the Grafana CloudWatch dashboard queries this name
+      RetentionInDays: 7
+
+  # ===================================================================== IAM
+  # Execution role: used by ECS itself to pull images from ECR and write logs.
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  # Task role for "shop": only what ECS Exec needs (shell into a container).
+  ShopTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ecs-exec
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: "*"
+
+  # Task role for "obs": ECS Exec + read-only CloudWatch so Grafana can query
+  # logs with the task's own credentials (no access keys stored anywhere).
+  ObsTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess
+      Policies:
+        - PolicyName: ecs-exec
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: "*"
+
+  # ================================================================ network
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: observability-shop tasks
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 8000,  ToPort: 8000,  CidrIp: !Ref AllowedCidr, Description: gateway API }
+        - { IpProtocol: tcp, FromPort: 8003,  ToPort: 8003,  CidrIp: !Ref AllowedCidr, Description: payments /admin/chaos (test route) }
+        - { IpProtocol: tcp, FromPort: 3000,  ToPort: 3000,  CidrIp: !Ref AllowedCidr, Description: Grafana }
+        - { IpProtocol: tcp, FromPort: 9090,  ToPort: 9090,  CidrIp: !Ref AllowedCidr, Description: Prometheus }
+        - { IpProtocol: tcp, FromPort: 16686, ToPort: 16686, CidrIp: !Ref AllowedCidr, Description: Jaeger UI }
+
+  # Tasks in this group may talk to each other on any TCP port
+  # (OTLP 4317 shop->obs, scrapes 8000-8003 obs->shop).
+  SecurityGroupSelfIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SecurityGroup
+      IpProtocol: tcp
+      FromPort: 0
+      ToPort: 65535
+      SourceSecurityGroupId: !Ref SecurityGroup
+      Description: task to task
+
+  # ======================================================= service discovery
+  # Cloud Map private DNS: each ECS service registers its task's IP as
+  # <name>.shop.local, so the two tasks can find each other by name.
+  Namespace:
+    Type: AWS::ServiceDiscovery::PrivateDnsNamespace
+    Properties:
+      Name: shop.local
+      Vpc: !Ref VpcId
+
+  ShopDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: shop
+      NamespaceId: !Ref Namespace
+      DnsConfig:
+        DnsRecords: [{ Type: A, TTL: 10 }]
+      HealthCheckCustomConfig: { FailureThreshold: 1 }
+
+  ObsDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: obs
+      NamespaceId: !Ref Namespace
+      DnsConfig:
+        DnsRecords: [{ Type: A, TTL: 10 }]
+      HealthCheckCustomConfig: { FailureThreshold: 1 }
+
+  # ======================================================= task definitions
+  ShopTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: observability-shop-app
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "1024"
+      Memory: "2048"
+      RuntimePlatform: { CpuArchitecture: X86_64, OperatingSystemFamily: LINUX }
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt ShopTaskRole.Arn
+      ContainerDefinitions:
+        - Name: postgres
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/shop-db:${ImageTag}"
+          Essential: true
+          Environment:
+            - { Name: POSTGRES_USER, Value: shop }
+            - { Name: POSTGRES_PASSWORD, Value: shop }
+            - { Name: POSTGRES_DB, Value: shop }
+          HealthCheck:
+            Command: ["CMD-SHELL", "pg_isready -U shop -d shop"]
+            Interval: 5
+            Timeout: 3
+            Retries: 10
+            StartPeriod: 10
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: shop }
+
+        - Name: gateway
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/shop-gateway:${ImageTag}"
+          Essential: true
+          PortMappings: [{ ContainerPort: 8000 }]
+          Environment:
+            - { Name: OTEL_SERVICE_NAME, Value: gateway }
+            - { Name: PORT, Value: "8000" }
+            - { Name: ORDERS_URL, Value: "http://localhost:8001" }
+            - { Name: INVENTORY_URL, Value: "http://localhost:8002" }
+            - { Name: OTEL_EXPORTER_OTLP_ENDPOINT, Value: "http://obs.shop.local:4317" }
+            - { Name: OTEL_EXPORTER_OTLP_PROTOCOL, Value: grpc }
+            - { Name: OTEL_TRACES_EXPORTER, Value: otlp }
+            - { Name: OTEL_METRICS_EXPORTER, Value: none }
+            - { Name: OTEL_LOGS_EXPORTER, Value: none }
+            - { Name: OTEL_PYTHON_FLASK_EXCLUDED_URLS, Value: "health,metrics" }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: shop }
+
+        - Name: orders
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/shop-orders:${ImageTag}"
+          Essential: true
+          PortMappings: [{ ContainerPort: 8001 }]
+          DependsOn: [{ ContainerName: postgres, Condition: HEALTHY }]
+          Environment:
+            - { Name: OTEL_SERVICE_NAME, Value: orders }
+            - { Name: PORT, Value: "8001" }
+            - { Name: INVENTORY_URL, Value: "http://localhost:8002" }
+            - { Name: PAYMENTS_URL, Value: "http://localhost:8003" }
+            - { Name: DATABASE_URL, Value: "postgresql://shop:shop@localhost:5432/shop" }
+            - { Name: OTEL_EXPORTER_OTLP_ENDPOINT, Value: "http://obs.shop.local:4317" }
+            - { Name: OTEL_EXPORTER_OTLP_PROTOCOL, Value: grpc }
+            - { Name: OTEL_TRACES_EXPORTER, Value: otlp }
+            - { Name: OTEL_METRICS_EXPORTER, Value: none }
+            - { Name: OTEL_LOGS_EXPORTER, Value: none }
+            - { Name: OTEL_PYTHON_FLASK_EXCLUDED_URLS, Value: "health,metrics" }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: shop }
+
+        - Name: inventory
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/shop-inventory:${ImageTag}"
+          Essential: true
+          PortMappings: [{ ContainerPort: 8002 }]
+          DependsOn: [{ ContainerName: postgres, Condition: HEALTHY }]
+          Environment:
+            - { Name: OTEL_SERVICE_NAME, Value: inventory }
+            - { Name: PORT, Value: "8002" }
+            - { Name: DATABASE_URL, Value: "postgresql://shop:shop@localhost:5432/shop" }
+            - { Name: OTEL_EXPORTER_OTLP_ENDPOINT, Value: "http://obs.shop.local:4317" }
+            - { Name: OTEL_EXPORTER_OTLP_PROTOCOL, Value: grpc }
+            - { Name: OTEL_TRACES_EXPORTER, Value: otlp }
+            - { Name: OTEL_METRICS_EXPORTER, Value: none }
+            - { Name: OTEL_LOGS_EXPORTER, Value: none }
+            - { Name: OTEL_PYTHON_FLASK_EXCLUDED_URLS, Value: "health,metrics" }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: shop }
+
+        - Name: payments
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/shop-payments:${ImageTag}"
+          Essential: true
+          PortMappings: [{ ContainerPort: 8003 }]
+          Environment:
+            - { Name: OTEL_SERVICE_NAME, Value: payments }
+            - { Name: PORT, Value: "8003" }
+            - { Name: PAYMENT_FAILURE_RATE, Value: "0" }
+            - { Name: PAYMENT_LATENCY_MS, Value: "50" }
+            - { Name: OTEL_EXPORTER_OTLP_ENDPOINT, Value: "http://obs.shop.local:4317" }
+            - { Name: OTEL_EXPORTER_OTLP_PROTOCOL, Value: grpc }
+            - { Name: OTEL_TRACES_EXPORTER, Value: otlp }
+            - { Name: OTEL_METRICS_EXPORTER, Value: none }
+            - { Name: OTEL_LOGS_EXPORTER, Value: none }
+            - { Name: OTEL_PYTHON_FLASK_EXCLUDED_URLS, Value: "health,metrics" }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: shop }
+
+  ObsTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: observability-shop-obs
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "1024"
+      Memory: "3072"
+      RuntimePlatform: { CpuArchitecture: X86_64, OperatingSystemFamily: LINUX }
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt ObsTaskRole.Arn
+      ContainerDefinitions:
+        - Name: jaeger
+          # 2.20.x: last release with the legacy search API Grafana's Jaeger data source uses.
+          Image: jaegertracing/jaeger:2.20.0
+          Essential: true
+          PortMappings: [{ ContainerPort: 16686 }, { ContainerPort: 4317 }, { ContainerPort: 4318 }]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: obs }
+
+        - Name: prometheus
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/shop-prometheus:${ImageTag}"
+          Essential: true
+          PortMappings: [{ ContainerPort: 9090 }]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: obs }
+
+        - Name: grafana
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/shop-grafana:${ImageTag}"
+          Essential: true
+          PortMappings: [{ ContainerPort: 3000 }]
+          Environment:
+            - { Name: GF_SECURITY_ADMIN_USER, Value: admin }
+            - { Name: GF_SECURITY_ADMIN_PASSWORD, Value: !Ref GrafanaAdminPassword }
+            - { Name: AWS_REGION, Value: !Ref AWS::Region }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: { awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: obs }
+
+  # ================================================================ services
+  # One task each. MinimumHealthyPercent 0 / MaximumPercent 100 = on redeploy,
+  # stop the old task before starting the new one. That means a short outage,
+  # but never two Postgres copies with different data (Postgres lives in the
+  # task - fine for a lab; production would use RDS).
+  ObsService:
+    Type: AWS::ECS::Service
+    DependsOn: SecurityGroupSelfIngress
+    Properties:
+      ServiceName: obs
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref ObsTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 1
+      EnableExecuteCommand: true
+      DeploymentConfiguration: { MinimumHealthyPercent: 0, MaximumPercent: 100 }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref SecurityGroup]
+      ServiceRegistries:
+        - RegistryArn: !GetAtt ObsDiscovery.Arn
+
+  ShopService:
+    Type: AWS::ECS::Service
+    DependsOn: [SecurityGroupSelfIngress, ObsService]
+    Properties:
+      ServiceName: shop
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref ShopTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 1
+      EnableExecuteCommand: true
+      DeploymentConfiguration: { MinimumHealthyPercent: 0, MaximumPercent: 100 }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref SecurityGroup]
+      ServiceRegistries:
+        - RegistryArn: !GetAtt ShopDiscovery.Arn
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+  LogGroupName:
+    Value: !Ref LogGroup
+  FindPublicIps:
+    Description: deploy.sh urls prints these for you
+    Value: !Sub "aws ecs list-tasks --cluster ${Cluster} --service-name shop|obs, then describe-tasks -> ENI -> ec2 describe-network-interfaces"

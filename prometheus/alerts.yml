@@ -1,0 +1,49 @@
+# Alert rules - REAL thresholds from the brief:
+#   error rate > 5%   OR   latency above 300 ms,   sustained for 10 minutes.
+#
+# alerts.practice.yml is the same file with 1-minute windows, for drills.
+# Switch with:  ALERT_RULES=alerts.practice.yml docker compose up -d prometheus
+
+groups:
+  - name: shop-red
+    rules:
+      # ---------------------------------------------------------------- errors
+      # Share of requests answered with 5xx, per service, over the last 5 min.
+      # Only 5xx count: a 4xx (bad input, unknown SKU) is the CLIENT's mistake,
+      # not a sign that our system is broken.
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum by (service) (rate(http_requests_total{status=~"5.."}[5m]))
+            /
+            sum by (service) (rate(http_requests_total[5m]))
+          ) > 0.05
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }}: {{ $value | humanizePercentage }} of requests failing"
+          description: >-
+            More than 5% of {{ $labels.service }} requests returned 5xx for 10 minutes.
+            Open the "Shop - Service Overview" dashboard, click an exemplar on the
+            latency graph or search Jaeger for error=true to find the failing span.
+
+      # --------------------------------------------------------------- latency
+      # "Latency above 300 ms" is measured as the 95th percentile: 95% of
+      # requests are faster than this. An average would hide a slow tail;
+      # the maximum would page on one unlucky request.
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (service, le) (rate(http_request_duration_seconds_bucket[5m]))
+          ) > 0.3
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }}: p95 latency {{ $value | humanizeDuration }}"
+          description: >-
+            95th percentile latency of {{ $labels.service }} has been above 300 ms
+            for 10 minutes. Click a slow exemplar on the dashboard to open its trace
+            and see which span is taking the time.

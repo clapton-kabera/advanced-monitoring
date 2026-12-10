@@ -3,12 +3,14 @@
 # Usage: ./scripts/smoke_test.sh   (stack must be running)
 set -euo pipefail
 
-GW=${GW:-http://localhost:8000}
-PAY=${PAY:-http://localhost:8003}
+HOST=${HOST:-localhost}          # on ECS: HOST=<shop task public IP>
+GW=${GW:-http://$HOST:8000}
+PAY=${PAY:-http://$HOST:8003}
 
 echo "== 1. Health checks"
-for port in 8000 8001 8002 8003; do
-  curl -fsS "http://localhost:${port}/health"; echo
+if [ "$HOST" = "localhost" ]; then ports="8000 8001 8002 8003"; else ports="8000 8003"; fi  # ECS only exposes these two
+for port in $ports; do
+  curl -fsS "http://$HOST:${port}/health"; echo
 done
 
 echo "== 2. List products (gateway -> inventory -> postgres)"
@@ -40,4 +42,4 @@ echo "== 8. Reset chaos to normal"
 curl -fsS -X POST "$PAY/admin/chaos" -H 'Content-Type: application/json' -d '{"failure_rate":0,"latency_ms":50}'; echo
 
 echo "== 9. Recent orders (expect PAID and PAYMENT_FAILED rows)"
-curl -fsS "http://localhost:8001/orders"; echo
+if [ "$HOST" = "localhost" ]; then curl -fsS "http://localhost:8001/orders"; echo; else echo "(orders port not exposed on ECS - check Grafana/CloudWatch instead)"; fi

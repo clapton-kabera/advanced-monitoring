@@ -1,0 +1,29 @@
+# Prometheus config - ECS (Fargate).
+# Apps run in the "shop" task, reachable through Cloud Map DNS as shop.shop.local.
+
+global:
+  scrape_interval: 5s       # short for a lab, so graphs react within seconds
+  evaluation_interval: 15s  # how often alert rules are checked
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: shop
+    # The "service" label is added HERE, not in the app: the app doesn't need
+    # to know its own name, and every series gets the same label that Jaeger
+    # (OTEL_SERVICE_NAME) and Loki (Alloy relabel) use.
+    static_configs:
+      - targets: ["shop.shop.local:8000"]
+        labels: { service: gateway }
+      - targets: ["shop.shop.local:8001"]
+        labels: { service: orders }
+      - targets: ["shop.shop.local:8002"]
+        labels: { service: inventory }
+      - targets: ["shop.shop.local:8003"]
+        labels: { service: payments }
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+        labels: { service: prometheus }

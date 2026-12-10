@@ -1,0 +1,62 @@
+# Unit tests for alerts.yml - run with:
+#   docker run --rm -v "$PWD/prometheus:/p" --entrypoint promtool prom/prometheus:v3.16.0 test rules /p/tests/alerts_test.yml
+# Each test feeds fake time series in and checks the alert fires (or not) when expected.
+
+rule_files:
+  - ../alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  # 1. gateway: 6 ok + 1 failed request per second  ->  ~14% errors.
+  #    Must NOT fire before 10 minutes of breach, MUST fire after.
+  - interval: 15s
+    input_series:
+      - series: 'http_requests_total{service="gateway",method="POST",route="/checkout",status="201"}'
+        values: '0+90x100'
+      - series: 'http_requests_total{service="gateway",method="POST",route="/checkout",status="502"}'
+        values: '0+15x100'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: HighErrorRate
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: HighErrorRate
+        exp_alerts:
+          - exp_labels: { severity: page, service: gateway }
+            exp_annotations:
+              summary: "gateway: 14.29% of requests failing"
+              description: "More than 5% of gateway requests returned 5xx for 10 minutes. Open the \"Shop - Service Overview\" dashboard, click an exemplar on the latency graph or search Jaeger for error=true to find the failing span."
+
+  # 2. 4xx responses are client mistakes and must NOT count as errors.
+  - interval: 15s
+    input_series:
+      - series: 'http_requests_total{service="gateway",method="POST",route="/checkout",status="201"}'
+        values: '0+90x100'
+      - series: 'http_requests_total{service="gateway",method="POST",route="/checkout",status="404"}'
+        values: '0+45x100'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: HighErrorRate
+        exp_alerts: []
+
+  # 3. payments: every request lands in the 0.3-0.4 s bucket  ->  p95 ~0.39 s.
+  - interval: 15s
+    input_series:
+      - series: 'http_request_duration_seconds_bucket{service="payments",method="POST",route="/charge",le="0.3"}'
+        values: '0x100'
+      - series: 'http_request_duration_seconds_bucket{service="payments",method="POST",route="/charge",le="0.4"}'
+        values: '0+75x100'
+      - series: 'http_request_duration_seconds_bucket{service="payments",method="POST",route="/charge",le="+Inf"}'
+        values: '0+75x100'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: HighLatencyP95
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: HighLatencyP95
+        exp_alerts:
+          - exp_labels: { severity: page, service: payments }
+            exp_annotations:
+              summary: "payments: p95 latency 395ms"
+              description: "95th percentile latency of payments has been above 300 ms for 10 minutes. Click a slow exemplar on the dashboard to open its trace and see which span is taking the time."

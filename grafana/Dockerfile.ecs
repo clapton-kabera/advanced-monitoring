@@ -1,0 +1,9 @@
+# Grafana image for ECS: provisioning and dashboards baked in.
+# ECS differences: CloudWatch replaces Loki (datasources from ecs/), and the
+# CloudWatch logs dashboard replaces the Loki one.
+FROM grafana/grafana:13.3.3
+COPY provisioning/dashboards/dashboards.yml /etc/grafana/provisioning/dashboards/dashboards.yml
+COPY ecs/datasources.yml                    /etc/grafana/provisioning/datasources/datasources.yml
+COPY dashboards/common/                     /var/lib/grafana/dashboards/common/
+COPY dashboards/ecs/                        /var/lib/grafana/dashboards/ecs/
+ENV GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/common/shop-overview.json

@@ -1,0 +1,73 @@
+// Grafana Alloy pipeline: Docker container stdout  ->  Loki
+//
+//   discovery.docker ──► loki.source.docker ──► loki.process ──► loki.write
+//                         (relabel rules from discovery.relabel)
+//
+// Open http://localhost:12345 to see this graph live, with health per component.
+
+// 1. Ask the Docker daemon which containers are running.
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+// 2. Relabel rules: decide WHICH containers to keep and WHAT Loki labels they get.
+//    (targets = [] because these rules are handed to loki.source.docker below,
+//    which applies them to each container it tails.)
+discovery.relabel "app_logs" {
+  targets = []
+
+  // Keep only the four app services. Postgres, Jaeger, Loki etc. are dropped
+  // so Loki holds the logs we actually correlate with traces.
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    regex         = "gateway|orders|inventory|payments"
+    action        = "keep"
+  }
+
+  // Compose service name -> Loki label "service" (matches OTEL_SERVICE_NAME,
+  // so the same name is used in Jaeger and Loki).
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+}
+
+// 3. Tail the logs of the kept containers.
+loki.source.docker "app" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.docker.containers.targets
+  relabel_rules = discovery.relabel.app_logs.rules
+  labels        = { "source" = "docker" }
+  forward_to    = [loki.process.json.receiver]
+}
+
+// 4. Parse each JSON line and promote ONLY "level" to a label.
+//    level has ~4 possible values -> low cardinality -> safe as a label.
+//    trace_id, span_id, sku... stay inside the line and are filtered at query
+//    time with `| json` (a label per trace_id would create a stream per request).
+loki.process "json" {
+  stage.json {
+    expressions = { level = "level", timestamp = "timestamp" }
+  }
+
+  // Use the time the app WROTE the line, not the time Alloy READ it.
+  // Without this, lines shipped in one batch get near-identical timestamps
+  // and a trace's log lines come back out of order.
+  stage.timestamp {
+    source = "timestamp"
+    format = "RFC3339Nano"
+  }
+
+  stage.labels {
+    values = { level = "" }
+  }
+
+  forward_to = [loki.write.local.receiver]
+}
+
+// 5. Push to Loki.
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

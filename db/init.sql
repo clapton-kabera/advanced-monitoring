@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS orders (
 );
 
 INSERT INTO products (sku, name, price_cents, stock) VALUES
-    ('BOOK-001', 'Observability Engineering (book)', 4500, 100000),
-    ('MUG-002',  'Coffee Mug',                       1200, 100000),
-    ('TEE-003',  'T-Shirt',                          2000, 100000)
+    ('BOOK-001', 'Observability Engineering (book)', 4500, 10000000),
+    ('MUG-002',  'Coffee Mug',                       1200, 10000000),
+    ('TEE-003',  'T-Shirt',                          2000, 10000000)
 ON CONFLICT (sku) DO NOTHING;

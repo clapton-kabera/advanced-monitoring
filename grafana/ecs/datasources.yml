@@ -1,0 +1,31 @@
+# Grafana data sources - ECS (Fargate).
+# Prometheus, Jaeger and Grafana run in the same task, so they share localhost.
+# Logs live in CloudWatch (awslogs driver); Grafana reads them with the task's
+# IAM role - no access keys anywhere.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://localhost:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 5s
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: jaeger
+
+  - name: Jaeger
+    uid: jaeger
+    type: jaeger
+    access: proxy
+    url: http://localhost:16686
+
+  - name: CloudWatch
+    uid: cloudwatch
+    type: cloudwatch
+    jsonData:
+      authType: default            # AWS SDK default chain -> the ECS task role
+      defaultRegion: ${AWS_REGION} # single $: filled from the container env

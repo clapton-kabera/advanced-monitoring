@@ -1,0 +1,52 @@
+# Grafana data sources - LOCAL (docker compose). Loaded at startup.
+# The ECS version (CloudWatch instead of Loki) is grafana/ecs/datasources.yml.
+#
+# Fixed uids let dashboards and the cross-links below refer to each other.
+# "$$" is an escaped "$": Grafana would otherwise treat ${...} as an
+# environment variable when reading this file.
+apiVersion: 1
+
+datasources:
+  # METRICS -> TRACES: latency exemplars carry a trace_id label; clicking an
+  # exemplar dot opens that trace in Jaeger.
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 5s            # matches scrape_interval
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: jaeger
+
+  # LOGS -> TRACES: a "derived field" finds trace_id in each log line and turns
+  # it into a link to Jaeger.
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    jsonData:
+      derivedFields:
+        - name: TraceID
+          matcherRegex: '"trace_id":\s*"(\w+)"'
+          url: "$${__value.raw}"
+          datasourceUid: jaeger
+          urlDisplayLabel: View trace
+
+  # TRACES -> LOGS: from any span, "Logs for this span" runs this Loki query
+  # for the span's trace_id.
+  - name: Jaeger
+    uid: jaeger
+    type: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    jsonData:
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: "-2m"
+        spanEndTimeShift: "2m"
+        customQuery: true
+        query: '{service=~".+"} | json | trace_id="$${__trace.traceId}"'

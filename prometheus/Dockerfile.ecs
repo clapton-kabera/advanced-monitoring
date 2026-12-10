@@ -1,0 +1,10 @@
+# Prometheus image for ECS: Fargate has no host folders to bind-mount, so the
+# config and rules are baked into the image instead.
+FROM prom/prometheus:v3.16.0
+ARG ALERT_RULES=alerts.yml
+COPY prometheus.ecs.yml /etc/prometheus/prometheus.yml
+COPY ${ALERT_RULES} /etc/prometheus/alerts.yml
+CMD ["--config.file=/etc/prometheus/prometheus.yml", \
+     "--storage.tsdb.path=/prometheus", \
+     "--enable-feature=exemplar-storage", \
+     "--web.enable-lifecycle"]

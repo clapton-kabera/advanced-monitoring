@@ -6,23 +6,22 @@ Routes:
   GET  /products    -> proxies to inventory-service
   POST /checkout    -> proxies to orders-service
 
-Every request that comes in here fans out to other services over HTTP,
-which is what will make a multi-service trace in Jaeger later.
+Tracing: zero-code (opentelemetry-instrument patches Flask + requests).
+Logs + metrics: observability.py (JSON logs with trace_id, RED metrics, /metrics).
 """
 import os
 
 import requests
 from flask import Flask, jsonify, request
-from opentelemetry import trace
-from opentelemetry.propagate import extract, inject
 
+from observability import instrument_app, setup_logging
+
+log = setup_logging()
 app = Flask(__name__)
-tracer = trace.get_tracer(__name__)
+instrument_app(app, log)
 
-headers = {}
-
-ORDERS_URL = os.getenv("ORDERS_URL", "http://orders:5000")
-INVENTORY_URL = os.getenv("INVENTORY_URL", "http://inventory:5000")
+ORDERS_URL = os.getenv("ORDERS_URL", "http://orders:8001")
+INVENTORY_URL = os.getenv("INVENTORY_URL", "http://inventory:8002")
 
 
 def forward(resp: requests.Response):
@@ -41,28 +40,20 @@ def health():
 
 @app.get("/products")
 def products():
-    ctx = extract(request.headers)
-
-    with tracer.start_as_current_span("gateway-handle-products", context=ctx):
-        try:
-            with tracer.start_as_current_span("call-inventory"):
-                inject(headers)
-                resp = requests.get(f"{INVENTORY_URL}/products", headers=headers, timeout=5)
-        except requests.RequestException as exc:
-            return jsonify({"error": "inventory unreachable", "detail": str(exc)}), 502
+    try:
+        resp = requests.get(f"{INVENTORY_URL}/products", timeout=5)
+    except requests.RequestException as exc:
+        log.error("inventory unreachable", extra={"error": str(exc)})
+        return jsonify({"error": "inventory unreachable", "detail": str(exc)}), 502
     return forward(resp)
 
 
 @app.post("/checkout")
 def checkout():
-    ctx = extract(request.headers)
     payload = request.get_json(silent=True) or {}
-
-    with tracer.start_as_current_span("gateway-handle-checkout", context=ctx):
-        try:
-            with tracer.start_as_current_span("call-orders"):
-                inject(headers)
-                resp = requests.post(f"{ORDERS_URL}/orders", headers=headers, json=payload, timeout=10)
-        except requests.RequestException as exc:
-            return jsonify({"error": "orders unreachable", "detail": str(exc)}), 502
+    try:
+        resp = requests.post(f"{ORDERS_URL}/orders", json=payload, timeout=10)
+    except requests.RequestException as exc:
+        log.error("orders unreachable", extra={"error": str(exc)})
+        return jsonify({"error": "orders unreachable", "detail": str(exc)}), 502
     return forward(resp)

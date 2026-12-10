@@ -1,0 +1,10 @@
+# Load every dashboard JSON found (recursively) under /var/lib/grafana/dashboards.
+apiVersion: 1
+
+providers:
+  - name: observability-shop
+    folder: Observability Shop
+    type: file
+    allowUiUpdates: true          # you can edit in the UI; export JSON to keep changes
+    options:
+      path: /var/lib/grafana/dashboards

@@ -1,14 +1,29 @@
 name: observability-shop
 
+# ---------------------------------------------------------------------------
+# Shared OpenTelemetry settings (YAML anchor). Each app service merges these
+# with `<<: *otel-env` and adds its own OTEL_SERVICE_NAME and PORT.
+# ---------------------------------------------------------------------------
+x-otel-env: &otel-env
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317   # gRPC (the distro's default protocol)
+  OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+  OTEL_TRACES_EXPORTER: otlp
+  OTEL_METRICS_EXPORTER: none     # metrics are pulled by Prometheus from /metrics
+  OTEL_LOGS_EXPORTER: none        # logs go stdout -> Alloy -> Loki
+  OTEL_PYTHON_FLASK_EXCLUDED_URLS: "health,metrics"   # no traces for scrapes/health checks
+  LOG_LEVEL: INFO
+
 services:
+  # =========================== application ===========================
+  # Each app listens on its own port (8000-8003) inside the container too,
+  # so the same settings work on ECS where all four share one localhost.
   postgres:
-    image: postgres:16-alpine
+    build: ./db
     environment:
       POSTGRES_USER: shop
       POSTGRES_PASSWORD: shop
       POSTGRES_DB: shop
     volumes:
-      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U shop -d shop"]
@@ -16,67 +31,123 @@ services:
       timeout: 3s
       retries: 10
 
-  inventory:
-    build: ./services/inventory
-    env_file:
-      - ./otel.env
+  gateway:
+    build: ./services/gateway
     environment:
-      DATABASE_URL: postgresql://shop:shop@postgres:5432/shop
-      OTEL_SERVICE_NAME: inventory
-    ports:
-      - "8002:5000"
-    depends_on:
-      postgres:
-        condition: service_healthy
-
-  payments:
-    build: ./services/payments
-    env_file:
-      - ./otel.env
-    environment:
-      PAYMENT_FAILURE_RATE: "0"
-      PAYMENT_LATENCY_MS: "50"
-      OTEL_SERVICE_NAME: payments
-    ports:
-      - "8003:5000"
+      <<: *otel-env
+      OTEL_SERVICE_NAME: gateway
+      PORT: "8000"
+      ORDERS_URL: http://orders:8001
+      INVENTORY_URL: http://inventory:8002
+    ports: ["8000:8000"]
+    depends_on: [orders, inventory]
 
   orders:
     build: ./services/orders
-    env_file:
-      - ./otel.env
     environment:
-      INVENTORY_URL: http://inventory:5000
-      PAYMENTS_URL: http://payments:5000
-      DATABASE_URL: postgresql://shop:shop@postgres:5432/shop
+      <<: *otel-env
       OTEL_SERVICE_NAME: orders
-    ports:
-      - "8001:5000"
+      PORT: "8001"
+      INVENTORY_URL: http://inventory:8002
+      PAYMENTS_URL: http://payments:8003
+      DATABASE_URL: postgresql://shop:shop@postgres:5432/shop
+    ports: ["8001:8001"]
     depends_on:
-      postgres:
-        condition: service_healthy
-      inventory:
-        condition: service_started
-      payments:
-        condition: service_started
+      postgres: { condition: service_healthy }
+      inventory: { condition: service_started }
+      payments: { condition: service_started }
 
-  gateway:
-    build: ./services/gateway
-    env_file:
-      - ./otel.env
+  inventory:
+    build: ./services/inventory
     environment:
-      ORDERS_URL: http://orders:5000
-      INVENTORY_URL: http://inventory:5000
-      OTEL_SERVICE_NAME: gateway
-    ports:
-      - "8000:5000"
+      <<: *otel-env
+      OTEL_SERVICE_NAME: inventory
+      PORT: "8002"
+      DATABASE_URL: postgresql://shop:shop@postgres:5432/shop
+    ports: ["8002:8002"]
     depends_on:
-      - orders
-      - inventory
+      postgres: { condition: service_healthy }
 
-  jaegar:
-    image: jaegertracing/jaeger
+  payments:
+    build: ./services/payments
+    environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: payments
+      PORT: "8003"
+      PAYMENT_FAILURE_RATE: "0"
+      PAYMENT_LATENCY_MS: "50"
+    ports: ["8003:8003"]
+
+  # Synthetic traffic - only starts when asked:
+  #   docker compose --profile load up -d loadgen
+  loadgen:
+    build: ./loadgen
+    profiles: ["load"]
+    environment:
+      TARGET: http://gateway:8000
+      RPS: "5"
+    depends_on: [gateway]
+
+  # ========================== observability ==========================
+  # TRACES
+  jaeger:
+    # Pinned to 2.20.x on purpose: Jaeger 2.21 removed the legacy /api/services
+    # and /api/traces search endpoints, which Grafana's Jaeger data source still
+    # uses for search. Don't bump this without checking Grafana's search works.
+    image: jaegertracing/jaeger:2.20.0
     ports:
-      - "16686:16686"
+      - "16686:16686"   # UI. OTLP 4317/4318 stay internal: only the apps send to it.
+
+  # METRICS + ALERT RULES
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --enable-feature=exemplar-storage   # keep trace_id exemplars -> click-through to traces
+      - --web.enable-lifecycle              # allows: curl -X POST localhost:9090/-/reload
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Real rules by default; for a quick drill:
+      #   ALERT_RULES=alerts.practice.yml docker compose up -d prometheus
+      - ./prometheus/${ALERT_RULES:-alerts.yml}:/etc/prometheus/alerts.yml:ro
+    ports:
+      - "9090:9090"     # UI: Status > Targets, Alerts, Graph
+
+  # LOGS
+  loki:
+    image: grafana/loki:3.7.11
+    command: -config.file=/etc/loki/local-config.yaml   # image's built-in single-node config
+    ports:
+      - "3100:3100"
+
+  alloy:
+    image: grafana/alloy:v1.22.0
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro   # read container logs
+    ports:
+      - "12345:12345"   # Alloy UI: live graph of the log pipeline
+    depends_on: [loki]
+
+  # DASHBOARDS (+ links between metrics, logs and traces)
+  grafana:
+    image: grafana/grafana:13.3.3
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin   # local only
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/common/shop-overview.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards/common:/var/lib/grafana/dashboards/common:ro
+      - ./grafana/dashboards/local:/var/lib/grafana/dashboards/local:ro
+    ports:
+      - "3000:3000"
+    depends_on: [prometheus, loki, jaeger]
 
 volumes:
   pgdata:
